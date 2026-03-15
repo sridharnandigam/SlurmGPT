@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+import logging
 from pathlib import Path
 
 from textual import events
@@ -22,6 +24,13 @@ FIELD_ORDER = [
 ]
 
 COMMAND_HISTORY_LIMIT = 20
+CHAT_HISTORY_LIMIT = 20
+
+
+@dataclass(frozen=True)
+class ChatMessage:
+    role: str
+    content: str
 
 
 class SlurmGPTApp(App[None]):
@@ -59,6 +68,7 @@ class SlurmGPTApp(App[None]):
         self._tunnel: SshTunnel | None = None
         self._mode = "boot"
         self._command_history: list[str] = []
+        self._chat_history: list[ChatMessage] = []
         self._history_index: int | None = None
         self._history_pending_value = ""
 
@@ -197,9 +207,11 @@ class SlurmGPTApp(App[None]):
             return
         if self._router.dispatch(self, value):
             return
+        self._remember_chat_message("user", value)
         thinking_message = "Thinking..."
         self._write_line(thinking_message)
         response = await run_agent_prompt(self, value)
+        self._remember_chat_message("assistant", response)
         self._replace_last_line(thinking_message, response)
 
     def _echo_input(self, value: str) -> None:
@@ -232,6 +244,11 @@ class SlurmGPTApp(App[None]):
     def command_help(self) -> str:
         return self._router.help_text()
 
+    def recent_chat_messages(self, limit: int = CHAT_HISTORY_LIMIT) -> list[ChatMessage]:
+        if limit <= 0:
+            return []
+        return self._chat_history[-limit:]
+
     @property
     def tunnel(self) -> SshTunnel | None:
         return self._tunnel
@@ -247,6 +264,11 @@ class SlurmGPTApp(App[None]):
             raise TunnelError("Tunnel is not connected.")
         return self._tunnel.run_slurm_command(argv)
 
+    def run_exploration_command(self, argv: list[str]) -> str:
+        if self._tunnel is None:
+            raise TunnelError("Tunnel is not connected.")
+        return self._tunnel.run_exploration_command(argv)
+
     def _remember_command(self, value: str) -> None:
         if not value:
             self._history_index = None
@@ -258,6 +280,16 @@ class SlurmGPTApp(App[None]):
             self._command_history = self._command_history[-COMMAND_HISTORY_LIMIT:]
         self._history_index = None
         self._history_pending_value = ""
+
+    def _remember_chat_message(self, role: str, content: str) -> None:
+        normalized_role = role.strip().lower()
+        normalized_content = content.strip()
+        if not normalized_role or not normalized_content:
+            return
+
+        self._chat_history.append(ChatMessage(role=normalized_role, content=normalized_content))
+        if len(self._chat_history) > CHAT_HISTORY_LIMIT:
+            self._chat_history = self._chat_history[-CHAT_HISTORY_LIMIT:]
 
     def _show_previous_command(self) -> None:
         assert self._input is not None
@@ -291,6 +323,10 @@ class SlurmGPTApp(App[None]):
 
 
 def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     app = SlurmGPTApp()
     app.run()
     return 0
@@ -308,7 +344,11 @@ def build_command_router() -> CommandRouter:
     allowed = ", ".join(sorted(ALLOWED_SLURM_COMMANDS))
     run_cmd = router.command("run", help_text=f"Execute an allowed SLURM command: {allowed}")
     run_cmd.command("squeue", help_text="Run squeue over SSH", handler=_handle_squeue)
-    run_cmd.command("sbatch", help_text="Upload a local batch script to a remote directory, then run sbatch", handler=_handle_sbatch)
+    run_cmd.command(
+        "sbatch",
+        help_text="Upload a local project directory to a remote directory, then run its .sbatch entry script",
+        handler=_handle_sbatch,
+    )
     run_cmd.command("sacct", help_text="Run sacct over SSH", handler=_handle_sacct)
     run_cmd.command("sstat", help_text="Run sstat over SSH", handler=_handle_sstat)
     # api_get = router.command("get", help_text="use /slurm/ REST API GET command. See REST API docs for endpoint info", handler=_handle_api_get)

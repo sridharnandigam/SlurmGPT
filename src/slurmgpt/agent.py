@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 from dataclasses import dataclass
@@ -19,9 +20,23 @@ DEFAULT_AGENT_INSTRUCTIONS = (
     "You are a SLURM operations assistant embedded in a local terminal UI. "
     "Use the available tools to inspect tunnel state and run SLURM commands when the user asks "
     "for live cluster information. Prefer tool calls over guessing. "
-    "Use `run_sbatch_tool` only when the user clearly wants to submit a local batch script and you "
-    "have both a local script path and a remote directory."
+    "You also have read-only login-node exploration tools for directory inspection. "
+    "Those tools are limited to these commands only: `pwd`, `ls`, `find`, `du`, and `stat`. "
+    "Do not attempt to execute scripts, shells, Python, or any custom command outside that allowlist. "
+    "Use `run_sbatch_tool` only when the user clearly wants to submit a project with `sbatch` and you "
+    "have both a local project directory and a remote directory. "
+    "SCP transfer is already implemented internally; you only need to provide the local project directory "
+    "and the remote directory to the tool. "
+    "The project directory must contain exactly one `.sbatch` entry script, which will be submitted after upload. "
+    "Before calling `run_sbatch_tool`, first verify the relevant local path exists with `inspect_local_path_tool`. "
+    "When a user wants to submit from a local directory or repository, check that directory first, then submit. "
+    "After `run_sbatch_tool`, treat a returned result as success unless the tool raised an error. "
+    "Do not wait for the submitted SLURM job to finish. Once `run_sbatch_tool` returns successfully, stop calling tools "
+    "and reply with the returned job ID. Do not perform extra post-submit checks unless the user explicitly asks for them."
 )
+CHAT_HISTORY_LIMIT = 20
+DEFAULT_MAX_TURNS = 20
+logger = logging.getLogger(__name__)
 
 
 class AgentError(RuntimeError):
@@ -85,10 +100,22 @@ class SlurmAgent:
                 "to enable OpenAI Agent SDK execution."
             )
 
-        result = await Runner.run(self.sdk_agent, prompt, context=SlurmAgentContext(app=self.app))
+        prompt_with_history = self._prompt_with_chat_history(prompt)
+        logger.info("agent run start prompt=%r", prompt)
+        try:
+            result = await Runner.run(
+                self.sdk_agent,
+                prompt_with_history,
+                context=SlurmAgentContext(app=self.app),
+                max_turns=DEFAULT_MAX_TURNS,
+            )
+        except Exception:
+            logger.exception("agent run failed prompt=%r", prompt)
+            raise
         final_output = getattr(result, "final_output", None)
         if final_output is None:
             raise AgentError("Agent finished without a final response.")
+        logger.info("agent run complete final_output=%r", final_output)
         return str(final_output)
 
     @property
@@ -131,12 +158,24 @@ class SlurmAgent:
         @function_tool
         def get_tunnel_status_tool(wrapper: RunContextWrapper[SlurmAgentContext]) -> str:
             """Return the current SSH tunnel status and endpoint details."""
-            return agent.get_tunnel_status()
+            return agent._log_tool_call("get_tunnel_status_tool", agent.get_tunnel_status)
 
         @function_tool
         def retry_tunnel_tool(wrapper: RunContextWrapper[SlurmAgentContext]) -> str:
             """Restart the SSH tunnel if it is disconnected or stale."""
-            return agent.retry_tunnel()
+            return agent._log_tool_call("retry_tunnel_tool", agent.retry_tunnel)
+
+        @function_tool
+        def inspect_local_path_tool(wrapper: RunContextWrapper[SlurmAgentContext], path: str) -> str:
+            """Inspect a local filesystem path before upload or submission.
+
+            Use this before `run_sbatch_tool` when the user references a local directory
+            or repository.
+
+            Args:
+                path: Local path to inspect.
+            """
+            return agent._log_tool_call("inspect_local_path_tool", agent.inspect_local_path, path=path)
 
         @function_tool
         def run_squeue_tool(wrapper: RunContextWrapper[SlurmAgentContext], arguments: str = "") -> str:
@@ -145,7 +184,7 @@ class SlurmAgent:
             Args:
                 arguments: Optional argument string, for example `--me` or `-j 12345`.
             """
-            return agent.run_squeue(arguments)
+            return agent._log_tool_call("run_squeue_tool", agent.run_squeue, arguments=arguments)
 
         @function_tool
         def run_sacct_tool(wrapper: RunContextWrapper[SlurmAgentContext], arguments: str = "") -> str:
@@ -154,7 +193,7 @@ class SlurmAgent:
             Args:
                 arguments: Optional argument string, for example `-j 12345 --format=JobID,State`.
             """
-            return agent.run_sacct(arguments)
+            return agent._log_tool_call("run_sacct_tool", agent.run_sacct, arguments=arguments)
 
         @function_tool
         def run_sstat_tool(wrapper: RunContextWrapper[SlurmAgentContext], arguments: str = "") -> str:
@@ -163,29 +202,72 @@ class SlurmAgent:
             Args:
                 arguments: Optional argument string, for example `-j 12345.batch --format=AveCPU,MaxRSS`.
             """
-            return agent.run_sstat(arguments)
+            return agent._log_tool_call("run_sstat_tool", agent.run_sstat, arguments=arguments)
 
         @function_tool
         def run_sbatch_tool(
             wrapper: RunContextWrapper[SlurmAgentContext],
-            local_batch_script: str,
+            local_project_directory: str,
             remote_directory: str,
         ) -> str:
-            """Upload a local batch script, then submit it with `sbatch`.
+            """Upload a local project directory, then submit its `.sbatch` entry script.
+
+            Workflow requirement:
+            1. Verify the relevant local path with `inspect_local_path_tool` first.
+            2. Call this tool.
+            3. If it returns successfully, stop and report the returned job ID.
+            4. Do not wait for job completion and do not make extra tool calls unless the user asks.
 
             Args:
-                local_batch_script: Local path to the `.sbatch` script to upload.
-                remote_directory: Remote directory where the script should be copied before submission.
+                local_project_directory: Local project directory to upload recursively with SCP.
+                    SCP is already implemented internally. This directory must contain exactly one
+                    `.sbatch` file that will be used as the entry script.
+                remote_directory: Remote parent directory where the uploaded project directory should
+                    be copied before submission.
             """
-            return agent.run_sbatch(local_batch_script, remote_directory)
+            return agent._log_tool_call(
+                "run_sbatch_tool",
+                agent.run_sbatch,
+                local_project_directory=local_project_directory,
+                remote_directory=remote_directory,
+            )
+
+        @function_tool
+        def explore_login_node_tool(wrapper: RunContextWrapper[SlurmAgentContext], arguments: str = "") -> str:
+            """Inspect login-node directories with read-only commands only.
+
+            Allowed commands are limited to: `pwd`, `ls`, `find`, `du`, and `stat`.
+
+            Args:
+                arguments: Full command line to run, for example `ls -lah ~/project` or
+                    `find ~/project -maxdepth 2 -type d`.
+            """
+            return agent._log_tool_call("explore_login_node_tool", agent.run_exploration_command, arguments=arguments)
+
+        @function_tool
+        def list_remote_directory_tool(wrapper: RunContextWrapper[SlurmAgentContext], path: str = "~") -> str:
+            """List a remote directory on the login node with `ls -lah`.
+
+            Args:
+                path: Remote directory path to inspect. Defaults to the remote home directory.
+            """
+            normalized_path = path.strip() or "~"
+            return agent._log_tool_call(
+                "list_remote_directory_tool",
+                agent.run_exploration_command,
+                arguments=f"ls -lah {shlex.quote(normalized_path)}",
+            )
 
         return [
             get_tunnel_status_tool,
             retry_tunnel_tool,
+            inspect_local_path_tool,
             run_squeue_tool,
             run_sacct_tool,
             run_sstat_tool,
             run_sbatch_tool,
+            explore_login_node_tool,
+            list_remote_directory_tool,
         ]
 
     def get_tunnel_status(self) -> str:
@@ -201,6 +283,27 @@ class SlurmAgent:
         self.app.retry_tunnel()
         return self.get_tunnel_status()
 
+    def _log_tool_call(self, tool_name: str, func: Any, /, **kwargs: Any) -> str:
+        logger.info("tool start %s args=%r", tool_name, kwargs)
+        try:
+            result = func(**kwargs)
+        except Exception:
+            logger.exception("tool failed %s args=%r", tool_name, kwargs)
+            raise
+        logger.info("tool complete %s result=%r", tool_name, result)
+        return str(result)
+
+    def inspect_local_path(self, path: str) -> str:
+        candidate = self._resolve_local_path(path)
+        resolved = Path(candidate)
+        if not resolved.exists():
+            return f"Local path does not exist: {resolved}"
+        if resolved.is_dir():
+            return f"Local directory exists: {resolved}"
+        if resolved.is_file():
+            return f"Local file exists: {resolved}"
+        return f"Local path exists but is not a regular file or directory: {resolved}"
+
     def run_squeue(self, arguments: str = "") -> str:
         return self._run_command("squeue", arguments)
 
@@ -210,9 +313,15 @@ class SlurmAgent:
     def run_sstat(self, arguments: str = "") -> str:
         return self._run_command("sstat", arguments)
 
-    def run_sbatch(self, local_batch_script: str, remote_directory: str) -> str:
-        resolved_script = self._resolve_local_path(local_batch_script)
-        return self.app.run_slurm_command(["sbatch", resolved_script, remote_directory])
+    def run_sbatch(self, local_project_directory: str, remote_directory: str) -> str:
+        resolved_project_directory = self._resolve_local_path(local_project_directory)
+        return self.app.run_slurm_command(["sbatch", resolved_project_directory, remote_directory])
+
+    def run_exploration_command(self, arguments: str = "") -> str:
+        argv = self._parse_command_arguments(arguments)
+        if not argv:
+            raise AgentError("A login-node exploration command is required.")
+        return self.app.run_exploration_command(argv)
 
     def _run_command(self, executable: str, arguments: str) -> str:
         argv = [executable, *self._parse_command_arguments(arguments)]
@@ -231,6 +340,32 @@ class SlurmAgent:
         if candidate.is_absolute():
             return str(candidate)
         return str((self.root / candidate).resolve())
+
+    def _prompt_with_chat_history(self, prompt: str) -> str:
+        history_getter = getattr(self.app, "recent_chat_messages", None)
+        if not callable(history_getter):
+            return prompt
+
+        raw_messages = history_getter(CHAT_HISTORY_LIMIT)
+        history_lines: list[str] = []
+        for message in raw_messages:
+            role = str(getattr(message, "role", "")).strip().lower()
+            content = str(getattr(message, "content", "")).strip()
+            if not role or not content:
+                continue
+            history_lines.append(f"{role.title()}: {content}")
+
+        if not history_lines:
+            return prompt
+
+        return "\n".join(
+            [
+                "Use the recent chat history below as conversation context.",
+                "Recent chat history:",
+                *history_lines,
+                "Respond to the latest user message.",
+            ]
+        )
 
 
 async def run_agent_prompt(app: object, prompt: str) -> str:
