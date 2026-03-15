@@ -1,0 +1,49 @@
+Metadata-Version: 2.4
+Name: slurmgpt
+Version: 0.1.0
+Summary: A terminal UI for gathering insights from a SLURM cluster.
+Author: OpenAI Codex
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+Requires-Dist: textual<1,>=0.58
+
+# SlurmGPT
+
+A terminal UI for interacting with your SLURM cluster locally to get summarized insights about your jobs, resource utilizations, and next steps for optimization.
+
+### V1
+
+Initial features:
+- Local Python Textual UI for managing SLURM config and SSH tunneling
+
+Setup:
+- Initialize the following environment variables
+    - $SLURM_USER_NAME
+    - $SLURM_JWT
+    - $SLURM_API_URL
+    - $SLURM_API_PORT
+    - $SLURM_CLUSTER_ENDPOINT
+- Saves them into local .env file
+
+### Run
+
+Create a virtual environment if needed, install dependencies, then run:
+
+```bash
+pip install -e .
+PYTHONPATH=src python -m slurmgpt.app
+```
+
+Or use the script entrypoint directly:
+
+```bash
+pip install -e .
+slurmgpt
+```
+
+On startup the app:
+- loads an existing `.env` into the form when available
+- lets you edit and save all required SLURM variables in a Textual interface
+- can test the SSH tunnel before connecting
+- defaults the SSH endpoint to `SLURM_USER_NAME@host` when you provide only a host
+- shows tunnel status in a copyable text area

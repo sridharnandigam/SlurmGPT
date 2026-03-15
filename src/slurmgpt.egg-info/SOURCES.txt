@@ -1,0 +1,12 @@
+README.md
+pyproject.toml
+src/slurmgpt/__init__.py
+src/slurmgpt/app.py
+src/slurmgpt/config.py
+src/slurmgpt/tunnel.py
+src/slurmgpt.egg-info/PKG-INFO
+src/slurmgpt.egg-info/SOURCES.txt
+src/slurmgpt.egg-info/dependency_links.txt
+src/slurmgpt.egg-info/entry_points.txt
+src/slurmgpt.egg-info/requires.txt
+src/slurmgpt.egg-info/top_level.txt

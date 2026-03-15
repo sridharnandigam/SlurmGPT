@@ -1,0 +1,2 @@
+"""SlurmGPT package."""
+
