@@ -6,6 +6,8 @@ Author: OpenAI Codex
 Requires-Python: >=3.10
 Description-Content-Type: text/markdown
 Requires-Dist: textual<1,>=0.58
+Requires-Dist: openai<2,>=1.0.0
+Requires-Dist: openai-agents<1,>=0.2
 
 # SlurmGPT
 
@@ -14,7 +16,7 @@ A terminal UI for interacting with your SLURM cluster locally to get summarized 
 ### V1
 
 Initial features:
-- Local Python Textual UI for managing SLURM config and SSH tunneling
+- Local Python Textual terminal UI for prompt-driven SLURM config and SSH tunneling
 
 Setup:
 - Initialize the following environment variables
@@ -42,8 +44,25 @@ slurmgpt
 ```
 
 On startup the app:
-- loads an existing `.env` into the form when available
-- lets you edit and save all required SLURM variables in a Textual interface
-- can test the SSH tunnel before connecting
+- loads an existing `.env` when available
+- otherwise prompts for each required SLURM value one line at a time
+- saves the new `.env` and then starts the SSH tunnel
 - defaults the SSH endpoint to `SLURM_USER_NAME@host` when you provide only a host
-- shows tunnel status in a copyable text area
+- keeps the session in a simple terminal-style Textual UI with slash commands and agent prompt routing
+
+Agent scaffold:
+- copy `.agent.env.example` to `.agent.env`
+- set `OPENAI_API_KEY` there to enable provider-backed agent setup
+- install the OpenAI dependencies with `pip install -e .`
+- free-form input is routed into the OpenAI Agents SDK, which can call tool wrappers for:
+  - tunnel status
+  - tunnel retry
+  - `squeue`
+  - `sacct`
+  - `sstat`
+  - `sbatch` with a local script path and remote destination directory
+
+
+## Future Work:
+- Convert to Golang. Easier for deployment
+- Better AI models either through prompt-engineering or fine-tuning.

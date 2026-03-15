@@ -42,7 +42,14 @@ On startup the app:
 Agent scaffold:
 - copy `.agent.env.example` to `.agent.env`
 - set `OPENAI_API_KEY` there to enable provider-backed agent setup
-- the current agent path initializes config and the client, but does not execute model requests yet
+- install the OpenAI dependencies with `pip install -e .`
+- free-form input is routed into the OpenAI Agents SDK, which can call tool wrappers for:
+  - tunnel status
+  - tunnel retry
+  - `squeue`
+  - `sacct`
+  - `sstat`
+  - `sbatch` with a local script path and remote destination directory
 
 
 ## Future Work:

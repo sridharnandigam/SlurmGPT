@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import Vertical
 from textual.widgets import Footer, Header, Input, TextArea
@@ -19,6 +20,8 @@ FIELD_ORDER = [
     "SLURM_API_PORT",
     "SLURM_CLUSTER_ENDPOINT",
 ]
+
+COMMAND_HISTORY_LIMIT = 20
 
 
 class SlurmGPTApp(App[None]):
@@ -55,6 +58,9 @@ class SlurmGPTApp(App[None]):
         self._config: SlurmConfig | None = None
         self._tunnel: SshTunnel | None = None
         self._mode = "boot"
+        self._command_history: list[str] = []
+        self._history_index: int | None = None
+        self._history_pending_value = ""
 
         ## Custom router for commands + subcommands
         self._router = build_command_router()
@@ -87,7 +93,7 @@ class SlurmGPTApp(App[None]):
 
         self._begin_setup()
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
         raw_value = event.value.strip()
         event.input.value = ""
         self._echo_input(raw_value)
@@ -97,8 +103,25 @@ class SlurmGPTApp(App[None]):
             self.call_after_refresh(self._focus_input)
             return
 
-        self._handle_command(raw_value)
+        self._remember_command(raw_value)
+        await self._handle_command(raw_value)
         self.call_after_refresh(self._focus_input)
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key not in {"up", "down"}:
+            return
+        if self._mode == "setup" or self._input is None or self.focused is not self._input:
+            return
+        if not self._command_history:
+            return
+
+        if event.key == "up":
+            self._show_previous_command()
+        else:
+            self._show_next_command()
+
+        event.stop()
+        event.prevent_default()
 
     def action_quit(self) -> None:
         self.exit()
@@ -169,12 +192,15 @@ class SlurmGPTApp(App[None]):
         self._write_line("")
         self._write_line(self._router.help_text())
 
-    def _handle_command(self, value: str) -> None:
+    async def _handle_command(self, value: str) -> None:
         if not value:
             return
         if self._router.dispatch(self, value):
             return
-        run_agent_prompt(self, value)
+        thinking_message = "Thinking..."
+        self._write_line(thinking_message)
+        response = await run_agent_prompt(self, value)
+        self._replace_last_line(thinking_message, response)
 
     def _echo_input(self, value: str) -> None:
         if self._mode == "setup" and self._setup_index < len(FIELD_ORDER):
@@ -189,6 +215,16 @@ class SlurmGPTApp(App[None]):
         existing = self._transcript.text
         self._transcript.text = f"{existing}\n{message}".strip()
         self._transcript.cursor_location = (self._transcript.document.line_count - 1, 0)
+
+    def _replace_last_line(self, expected: str, replacement: str) -> None:
+        assert self._transcript is not None
+        lines = self._transcript.text.splitlines()
+        if lines and lines[-1] == expected:
+            lines[-1] = replacement
+            self._transcript.text = "\n".join(lines)
+            self._transcript.cursor_location = (self._transcript.document.line_count - 1, 0)
+            return
+        self._write_line(replacement)
 
     def write_line(self, message: str) -> None:
         self._write_line(message)
@@ -210,6 +246,44 @@ class SlurmGPTApp(App[None]):
         if self._tunnel is None:
             raise TunnelError("Tunnel is not connected.")
         return self._tunnel.run_slurm_command(argv)
+
+    def _remember_command(self, value: str) -> None:
+        if not value:
+            self._history_index = None
+            self._history_pending_value = ""
+            return
+
+        self._command_history.append(value)
+        if len(self._command_history) > COMMAND_HISTORY_LIMIT:
+            self._command_history = self._command_history[-COMMAND_HISTORY_LIMIT:]
+        self._history_index = None
+        self._history_pending_value = ""
+
+    def _show_previous_command(self) -> None:
+        assert self._input is not None
+        if self._history_index is None:
+            self._history_pending_value = self._input.value
+            self._history_index = len(self._command_history) - 1
+        elif self._history_index > 0:
+            self._history_index -= 1
+
+        self._input.value = self._command_history[self._history_index]
+        self._input.cursor_position = len(self._input.value)
+
+    def _show_next_command(self) -> None:
+        assert self._input is not None
+        if self._history_index is None:
+            return
+
+        if self._history_index < len(self._command_history) - 1:
+            self._history_index += 1
+            self._input.value = self._command_history[self._history_index]
+        else:
+            self._history_index = None
+            self._input.value = self._history_pending_value
+            self._history_pending_value = ""
+
+        self._input.cursor_position = len(self._input.value)
 
     def _focus_input(self) -> None:
         if self._input is not None:
@@ -234,7 +308,7 @@ def build_command_router() -> CommandRouter:
     allowed = ", ".join(sorted(ALLOWED_SLURM_COMMANDS))
     run_cmd = router.command("run", help_text=f"Execute an allowed SLURM command: {allowed}")
     run_cmd.command("squeue", help_text="Run squeue over SSH", handler=_handle_squeue)
-    run_cmd.command("sbatch", help_text="Run sbatch over SSH", handler=_handle_sbatch)
+    run_cmd.command("sbatch", help_text="Upload a local batch script to a remote directory, then run sbatch", handler=_handle_sbatch)
     run_cmd.command("sacct", help_text="Run sacct over SSH", handler=_handle_sacct)
     run_cmd.command("sstat", help_text="Run sstat over SSH", handler=_handle_sstat)
     # api_get = router.command("get", help_text="use /slurm/ REST API GET command. See REST API docs for endpoint info", handler=_handle_api_get)

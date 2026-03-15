@@ -9,10 +9,13 @@ description = "A terminal UI for gathering insights from a SLURM cluster."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [
+  { name = "Sridhar Nandigam" }
   { name = "OpenAI Codex" }
 ]
 dependencies = [
   "textual>=0.58,<1",
+  "openai>=1.0.0,<2",
+  "openai-agents>=0.2,<1",
 ]
 
 [project.scripts]
