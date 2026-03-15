@@ -6,8 +6,10 @@ from textual.app import App, ComposeResult
 from textual.containers import Vertical
 from textual.widgets import Footer, Header, Input, TextArea
 
+from .agent import run_agent_prompt
 from .config import PROMPTS, SlurmConfig, env_path, has_complete_config, load_config, save_env
-from .tunnel import SshTunnel, TunnelError
+from .router import CommandContext, CommandRouter
+from .tunnel import ALLOWED_SLURM_COMMANDS, SshTunnel, TunnelError
 
 
 FIELD_ORDER = [
@@ -17,13 +19,6 @@ FIELD_ORDER = [
     "SLURM_API_PORT",
     "SLURM_CLUSTER_ENDPOINT",
 ]
-
-
-HELP_TEXT = """Commands:
-  status  Show tunnel details
-  help    Show available commands
-  retry   Retry the SSH tunnel after a failure
-  quit    Exit the app"""
 
 
 class SlurmGPTApp(App[None]):
@@ -60,6 +55,9 @@ class SlurmGPTApp(App[None]):
         self._config: SlurmConfig | None = None
         self._tunnel: SshTunnel | None = None
         self._mode = "boot"
+
+        ## Custom router for commands + subcommands
+        self._router = build_command_router()
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -146,18 +144,20 @@ class SlurmGPTApp(App[None]):
         self._write_line(f"Saved configuration to {self._env_path}.")
         self._start_tunnel()
 
+
+    ## SSH Tunnel Setup
     def _start_tunnel(self) -> None:
         assert self._config is not None
         self._mode = "session"
         assert self._input is not None
-        self._input.placeholder = "status, help, retry, quit"
+        self._input.placeholder = "Enter /help or ask the agent"
         self._write_line("Establishing SSH tunnel...")
 
         try:
             self._tunnel = SshTunnel.start(self._config)
         except TunnelError as exc:
             self._write_line(f"Failed to establish SSH tunnel: {exc}")
-            self._write_line("Use `retry` to try again or `quit` to exit.")
+            self._write_line("Use `/tunnel retry` to try again or `/quit` to exit.")
             return
 
         self._write_line(
@@ -167,34 +167,14 @@ class SlurmGPTApp(App[None]):
             f"via {self._tunnel.info.cluster_endpoint}."
         )
         self._write_line("")
-        self._write_line(HELP_TEXT)
+        self._write_line(self._router.help_text())
 
     def _handle_command(self, value: str) -> None:
-        command = value.lower()
-        if not command:
+        if not value:
             return
-        if command in {"quit", "exit"}:
-            self.exit()
+        if self._router.dispatch(self, value):
             return
-        if command in {"help", "?"}:
-            self._write_line(HELP_TEXT)
-            return
-        if command == "status":
-            if self._tunnel is None:
-                self._write_line("Tunnel is not connected.")
-                return
-            self._write_line(
-                f"Tunnel is active on {self._tunnel.info.local_host}:{self._tunnel.info.local_port} "
-                f"for {self._tunnel.info.remote_host}:{self._tunnel.info.remote_port}."
-            )
-            return
-        if command == "retry":
-            if self._tunnel is not None:
-                self._tunnel.stop()
-                self._tunnel = None
-            self._start_tunnel()
-            return
-        self._write_line("Unknown command. Type `help` for available commands.")
+        run_agent_prompt(self, value)
 
     def _echo_input(self, value: str) -> None:
         if self._mode == "setup" and self._setup_index < len(FIELD_ORDER):
@@ -210,6 +190,27 @@ class SlurmGPTApp(App[None]):
         self._transcript.text = f"{existing}\n{message}".strip()
         self._transcript.cursor_location = (self._transcript.document.line_count - 1, 0)
 
+    def write_line(self, message: str) -> None:
+        self._write_line(message)
+
+    def command_help(self) -> str:
+        return self._router.help_text()
+
+    @property
+    def tunnel(self) -> SshTunnel | None:
+        return self._tunnel
+
+    def retry_tunnel(self) -> None:
+        if self._tunnel is not None:
+            self._tunnel.stop()
+            self._tunnel = None
+        self._start_tunnel()
+
+    def run_slurm_command(self, argv: list[str]) -> str:
+        if self._tunnel is None:
+            raise TunnelError("Tunnel is not connected.")
+        return self._tunnel.run_slurm_command(argv)
+
     def _focus_input(self) -> None:
         if self._input is not None:
             self.set_focus(self._input)
@@ -219,6 +220,81 @@ def main() -> int:
     app = SlurmGPTApp()
     app.run()
     return 0
+
+## Command definitions and routing
+def build_command_router() -> CommandRouter:
+    router = CommandRouter()
+    router.command("help", help_text="Show available commands", handler=_handle_help, aliases=("?",))
+    router.command("quit", help_text="Exit the app", handler=_handle_quit, aliases=("exit",))
+
+    tunnel_cmd = router.command("tunnel", help_text="SSH tunnel commands")
+    tunnel_cmd.command("status", help_text="Show tunnel details", handler=_handle_tunnel_status)
+    tunnel_cmd.command("retry", help_text="Retry the SSH tunnel", handler=_handle_tunnel_retry)
+
+    allowed = ", ".join(sorted(ALLOWED_SLURM_COMMANDS))
+    run_cmd = router.command("run", help_text=f"Execute an allowed SLURM command: {allowed}")
+    run_cmd.command("squeue", help_text="Run squeue over SSH", handler=_handle_squeue)
+    run_cmd.command("sbatch", help_text="Run sbatch over SSH", handler=_handle_sbatch)
+    run_cmd.command("sacct", help_text="Run sacct over SSH", handler=_handle_sacct)
+    run_cmd.command("sstat", help_text="Run sstat over SSH", handler=_handle_sstat)
+    # api_get = router.command("get", help_text="use /slurm/ REST API GET command. See REST API docs for endpoint info", handler=_handle_api_get)
+
+
+    return router
+
+
+def _handle_help(context: CommandContext) -> None:
+    context.app.write_line(context.app.command_help())
+
+
+def _handle_quit(context: CommandContext) -> None:
+    context.app.exit()
+
+
+def _handle_tunnel_status(context: CommandContext) -> None:
+    tunnel = context.app.tunnel
+    if tunnel is None:
+        context.app.write_line("Tunnel is not connected.")
+        return
+    context.app.write_line(
+        f"Tunnel is active on {tunnel.info.local_host}:{tunnel.info.local_port} "
+        f"for {tunnel.info.remote_host}:{tunnel.info.remote_port}."
+    )
+
+def _handle_tunnel_retry(context: CommandContext) -> None:
+    context.app.retry_tunnel()
+
+def _handle_squeue(context: CommandContext) -> None:
+    _handle_run_command(context, "squeue")
+
+
+def _handle_sbatch(context: CommandContext) -> None:
+    _handle_run_command(context, "sbatch")
+
+
+def _handle_sacct(context: CommandContext) -> None:
+    _handle_run_command(context, "sacct")
+
+
+def _handle_sstat(context: CommandContext) -> None:
+    _handle_run_command(context, "sstat")
+
+
+def _handle_run_command(context: CommandContext, executable: str) -> None:
+    try:
+        output = context.app.run_slurm_command([executable, *context.args])
+    except TunnelError as exc:
+        context.app.write_line(f"Failed to run `{executable}`: {exc}")
+        return
+
+    context.app.write_line(f"$ {executable}{_format_args(context.args)}")
+    context.app.write_line(output)
+
+
+def _format_args(args: list[str]) -> str:
+    if not args:
+        return ""
+    return " " + " ".join(args)
 
 
 if __name__ == "__main__":

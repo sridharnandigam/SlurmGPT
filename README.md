@@ -37,4 +37,14 @@ On startup the app:
 - otherwise prompts for each required SLURM value one line at a time
 - saves the new `.env` and then starts the SSH tunnel
 - defaults the SSH endpoint to `SLURM_USER_NAME@host` when you provide only a host
-- keeps the session in a simple terminal-style Textual UI with commands like `status`, `help`, `retry`, and `quit`
+- keeps the session in a simple terminal-style Textual UI with slash commands and agent prompt routing
+
+Agent scaffold:
+- copy `.agent.env.example` to `.agent.env`
+- set `OPENAI_API_KEY` there to enable provider-backed agent setup
+- the current agent path initializes config and the client, but does not execute model requests yet
+
+
+## Future Work:
+- Convert to Golang. Easier for deployment
+- Better AI models either through prompt-engineering or fine-tuning.
